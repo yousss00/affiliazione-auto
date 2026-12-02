@@ -1,5 +1,6 @@
 import os
 import re
+import time
 import html
 import feedparser
 from google import genai
@@ -18,12 +19,14 @@ def estrai_asin(testo: str) -> str:
     """Cerca un codice ASIN Amazon (10 caratteri alfanumerici, es. B09XYZ1234) in un testo o URL."""
     if not testo:
         return ""
-    # Cerca pattern tipici di URL Amazon o CamelCamelCamel
-    match = re.search(r"(?:/dp/|/gp/product/|/product/|/ASIN/|asin=|/d/)([A-Z0-9]{10})(?:[/?#&\"'\s]|$)", testo, re.IGNORECASE)
+    match = re.search(
+        r"(?:/dp/|/gp/product/|/product/|/ASIN/|asin=|/d/)([A-Z0-9]{10})(?:[/?#&\"'\s]|$)",
+        testo,
+        re.IGNORECASE,
+    )
     if match:
         return match.group(1).upper()
 
-    # Fallback: cerca una parola di 10 caratteri che inizia con B0 (molto comune per i prodotti Amazon)
     match_b0 = re.search(r"\b(B0[A-Z0-9]{8})\b", testo)
     if match_b0:
         return match_b0.group(1).upper()
@@ -31,20 +34,52 @@ def estrai_asin(testo: str) -> str:
     return ""
 
 
+def estrai_immagine_feed(voce) -> str:
+    """Prova a recuperare un URL immagine dal feed RSS, se presente."""
+    for campo in ("media_content", "media_thumbnail", "enclosures"):
+        valore = voce.get(campo)
+        if isinstance(valore, list):
+            for item in valore:
+                if isinstance(item, dict) and item.get("url"):
+                    url = item["url"].strip()
+                    if url.startswith("http"):
+                        return url
+
+    sintesi = voce.get("summary", "") or voce.get("description", "")
+    match_img = re.search(r'<img[^>]+src=["\'](https?://[^"\']+)["\']', sintesi, re.IGNORECASE)
+    if match_img:
+        return match_img.group(1).strip()
+
+    return ""
+
+
+def pulisci_titolo(titolo: str) -> str:
+    """Rimuove la coda tecnica '- down ... to ... from ...' tipica di CamelCamelCamel."""
+    pulito = re.split(r"\s+-\s+down\s+", titolo, maxsplit=1, flags=re.IGNORECASE)[0]
+    return pulito.strip() or titolo.strip()
+
+
 def genera_scheda_offerta(titolo: str, sintesi: str) -> str:
     """Chiede a Gemini una scheda breve e utile in italiano."""
     prompt = (
-        "Sei un esperto di acquisti online in Italia. Scrivi in italiano massimo 3 frasi brevi "
-        "su questo prodotto in offerta: spiega a chi serve davvero e un consiglio pratico prima di comprarlo. "
+        "Sei un esperto di acquisti online in Italia. Scrivi in italiano massimo 2 frasi brevi "
+        "su questo prodotto: spiega a chi è utile e un consiglio pratico prima dell'acquisto. "
         "Non inventare prezzi e non usare toni esagerati.\n"
         f"Prodotto: {titolo}\n"
         f"Dettagli: {sintesi}"
     )
-    response = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=prompt,
-    )
-    return (response.text or "").strip()
+    for modello in ("gemini-2.5-flash", "gemini-2.0-flash"):
+        try:
+            response = client.models.generate_content(
+                model=modello,
+                contents=prompt,
+            )
+            testo = (response.text or "").strip()
+            if testo:
+                return testo
+        except Exception:
+            time.sleep(1)
+    return "Prodotto selezionato tra le offerte su Amazon Italia. Verifica disponibilità e dettagli nella scheda ufficiale."
 
 
 def costruisci_pagina():
@@ -55,12 +90,11 @@ def costruisci_pagina():
     for url_feed in feed_urls:
         feed = feedparser.parse(url_feed)
 
-        for voce in feed.entries[:20]:
-            titolo_grezzo = voce.get("title", "Offerta Amazon")
+        for voce in feed.entries[:30]:
+            titolo_grezzo = pulisci_titolo(voce.get("title", "Offerta Amazon"))
             sintesi_grezza = voce.get("summary", "") or voce.get("description", "")
             link_grezzo = voce.get("link", "")
 
-            # Raccogliamo eventuale testo extra dai link secondari della voce
             link_extra = " ".join(
                 l.get("href", "") for l in voce.get("links", []) if isinstance(l, dict)
             )
@@ -72,31 +106,38 @@ def costruisci_pagina():
 
             asin_visti.add(asin)
             link_affiliato = f"https://www.amazon.it/dp/{asin}?tag={AMAZON_TAG}"
+            img_url = estrai_immagine_feed(voce)
 
             titolo = html.escape(titolo_grezzo)
-            try:
-                testo_ai = html.escape(genera_scheda_offerta(titolo_grezzo, sintesi_grezza))
-            except Exception:
-                testo_ai = html.escape(
-                    "Prodotto selezionato tra le offerte su Amazon Italia. Verifica disponibilità e dettagli nella scheda ufficiale."
+            testo_ai = html.escape(genera_scheda_offerta(titolo_grezzo, sintesi_grezza))
+            time.sleep(0.5)
+
+            img_html = ""
+            if img_url:
+                img_html = (
+                    f'<img class="prod-img" src="{html.escape(img_url)}" alt="{titolo}" '
+                    f'loading="lazy" onerror="this.style.display=\'none\'" />'
                 )
 
             card = f"""
         <article class="card">
-          <span class="badge">Offerta Amazon.it</span>
-          <h2>{titolo}</h2>
-          <p>{testo_ai}</p>
-          <a class="btn" href="{html.escape(link_affiliato)}" target="_blank" rel="nofollow sponsored noopener">
-            Verifica prezzo su Amazon.it &rarr;
-          </a>
+          {img_html}
+          <div class="card-body">
+            <span class="badge">Offerta Amazon.it</span>
+            <h2>{titolo}</h2>
+            <p>{testo_ai}</p>
+            <a class="btn" href="{html.escape(link_affiliato)}" target="_blank" rel="nofollow sponsored noopener">
+              Verifica prezzo su Amazon.it &rarr;
+            </a>
+          </div>
         </article>
         """
             cards_html.append(card)
 
-            if len(cards_html) >= 12:
+            if len(cards_html) >= 15:
                 break
 
-        if len(cards_html) >= 12:
+        if len(cards_html) >= 15:
             break
 
     if not cards_html:
@@ -115,13 +156,19 @@ def costruisci_pagina():
     header {{ margin-bottom: 24px; }}
     h1 {{ margin-bottom: 6px; font-size: 1.8rem; }}
     .sub {{ color: #4b5563; margin-top: 0; }}
-    .card {{ background: #ffffff; padding: 20px; border-radius: 12px; margin-bottom: 16px; box-shadow: 0 1px 4px rgba(0,0,0,0.08); }}
+    .card {{ display: flex; gap: 18px; align-items: flex-start; background: #ffffff; padding: 20px; border-radius: 12px; margin-bottom: 16px; box-shadow: 0 1px 4px rgba(0,0,0,0.08); }}
+    .prod-img {{ width: 130px; height: 130px; object-fit: contain; background: #f9fafb; border-radius: 8px; padding: 6px; flex-shrink: 0; }}
+    .card-body {{ flex: 1; }}
     .badge {{ display: inline-block; background: #fef3c7; color: #92400e; font-size: 0.75rem; font-weight: 700; padding: 4px 8px; border-radius: 6px; margin-bottom: 8px; }}
     h2 {{ margin: 4px 0 10px; font-size: 1.15rem; line-height: 1.4; }}
     p {{ line-height: 1.55; color: #374151; }}
     .btn {{ display: inline-block; margin-top: 8px; padding: 10px 18px; background: #ff9900; color: #111827; font-weight: 700; text-decoration: none; border-radius: 8px; }}
     .btn:hover {{ background: #f59e0b; }}
     footer {{ font-size: 0.85rem; color: #6b7280; margin-top: 36px; border-top: 1px solid #d1d5db; padding-top: 16px; }}
+    @media (max-width: 600px) {{
+      .card {{ flex-direction: column; }}
+      .prod-img {{ width: 100%; height: 180px; }}
+    }}
   </style>
 </head>
 <body>
