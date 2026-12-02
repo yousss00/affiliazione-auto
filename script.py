@@ -10,8 +10,9 @@ GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 AMAZON_TAG = os.environ.get("AMAZON_TAG", "tuoid-21").strip()
 RSS_URL_RAW = os.environ.get("RSS_URL", "").strip()
 
-MAX_OFFERTE = 20
-DIMENSIONE_BLOCCO = 5
+MAX_OFFERTE = 16
+MAX_VOCI_PER_FEED = 30
+DIMENSIONE_BLOCCO = 4
 
 if not GEMINI_API_KEY or not RSS_URL_RAW:
     raise ValueError("Mancano GEMINI_API_KEY o RSS_URL nelle variabili d'ambiente.")
@@ -39,44 +40,68 @@ def estrai_asin(testo: str) -> str:
 
 def pulisci_titolo(titolo: str) -> str:
     pulito = re.split(r"\s+-\s+down\s+", titolo, maxsplit=1, flags=re.IGNORECASE)[0]
-    return pulito.strip() or titolo.strip()
+    pulito = pulito.strip()
+    return pulito if pulito else titolo.strip()
+
+
+def genera_descrizione_singola(titolo: str, sintesi: str) -> str:
+    prompt = (
+        "Scrivi in italiano massimo 2 frasi brevi e utili su questo prodotto in offerta su Amazon. "
+        "Indica a chi è adatto e un consiglio pratico prima dell'acquisto. Non inventare prezzi.\n"
+        f"Prodotto: {titolo}\n"
+        f"Dettagli: {sintesi[:200]}"
+    )
+    for modello in ("gemini-2.5-flash", "gemini-2.0-flash"):
+        try:
+            resp = client.models.generate_content(model=modello, contents=prompt)
+            testo = (resp.text or "").strip()
+            if testo:
+                return testo
+        except Exception:
+            time.sleep(1.5)
+    return "Offerta segnalata su Amazon Italia. Verifica disponibilità e dettagli nella scheda prodotto."
 
 
 def genera_descrizioni_blocco(prodotti: list[dict]) -> list[str]:
-    """Chiede a Gemini una frase/due brevi per un gruppo di prodotti in una sola richiesta."""
     fallback = [
-        "Offerta segnalata su Amazon Italia. Controlla disponibilità, varianti e condizioni attuali prima dell'acquisto."
+        "Offerta segnalata su Amazon Italia. Controlla disponibilità e varianti prima dell'acquisto."
         for _ in prodotti
     ]
 
-    elenco_testo = "\n".join(
-        f"{idx + 1}. Titolo: {p['titolo']} | Info: {p['sintesi'][:180]}"
-        for idx, p in enumerate(prodotti)
-    )
+    righe = []
+    for idx, p in enumerate(prodotti, start=1):
+        sintesi_breve = re.sub(r"\s+", " ", p["sintesi"])[:150]
+        righe.append(f"{idx}. {p['titolo']} ({sintesi_breve})")
+
+    elenco = "\n".join(righe)
+    n = len(prodotti)
 
     prompt = (
-        "Sei un assistente per acquisti online in Italia. Per ciascun prodotto numerato qui sotto, "
-        "scrivi in italiano massimo 1-2 frasi brevi e concrete su a chi serve e cosa controllare prima di comprarlo. "
-        "Non inventare prezzi e non usare toni esagerati. "
-        f"Rispondi SOLO con un array JSON di esattamente {len(prodotti)} stringhe, nello stesso ordine.\n\n"
-        f"{elenco_testo}"
+        f"Per ciascuno di questi {n} prodotti, scrivi in italiano 1-2 frasi brevi e concrete "
+        "su utilità e cosa controllare prima dell'acquisto. Non inventare prezzi.\n"
+        f"Rispondi ESCLUSIVAMENTE con un array JSON di {n} stringhe, senza altro testo.\n\n"
+        f"{elenco}"
     )
 
     for modello in ("gemini-2.5-flash", "gemini-2.0-flash"):
         try:
-            response = client.models.generate_content(
-                model=modello,
-                contents=prompt,
-            )
-            grezzo = (response.text or "").strip()
+            resp = client.models.generate_content(model=modello, contents=prompt)
+            grezzo = (resp.text or "").strip()
             grezzo = re.sub(r"^```(?:json)?\s*|\s*```$", "", grezzo, flags=re.IGNORECASE).strip()
-            dati = json.loads(grezzo)
-            if isinstance(dati, list) and len(dati) == len(prodotti):
-                return [str(x).strip() or fallback[i] for i, x in enumerate(dati)]
+            match_arr = re.search(r"\[.*\]", grezzo, flags=re.DOTALL)
+            if match_arr:
+                dati = json.loads(match_arr.group(0))
+                if isinstance(dati, list) and len(dati) == n:
+                    return [str(x).strip() or fallback[i] for i, x in enumerate(dati)]
         except Exception:
-            time.sleep(2)
+            time.sleep(1.5)
 
-    return fallback
+    # Ripiego sicuro: se il JSON a blocchi non torna, prova singolarmente i primi o usa il fallback
+    risultato = []
+    for p in prodotti:
+        risultato.append(genera_descrizione_singola(p["titolo"], p["sintesi"]))
+        time.sleep(1.5)
+    return risultato
 
 
 def costruisci_pagina():
@@ -87,7 +112,7 @@ def costruisci_pagina():
     for url_feed in feed_urls:
         feed = feedparser.parse(url_feed)
 
-        for voce in feed.entries[:40]:
+        for voce in feed.entries[:MAX_VOCI_PER_FEED]:
             titolo_grezzo = pulisci_titolo(voce.get("title", "Offerta Amazon"))
             sintesi_grezza = voce.get("summary", "") or voce.get("description", "")
             link_grezzo = voce.get("link", "")
@@ -147,4 +172,35 @@ def costruisci_pagina():
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Migliori Offerte Amazon Italia - Selezione Automatica</title>
   <style>
-    body {{ font-family: -apple-system
+    body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; max-width: 800px; margin: 32px auto; padding: 0 16px; background: #f3f4f6; color: #1f2937; }}
+    header {{ margin-bottom: 24px; }}
+    h1 {{ margin-bottom: 6px; font-size: 1.8rem; }}
+    .sub {{ color: #4b5563; margin-top: 0; }}
+    .card {{ background: #ffffff; padding: 20px; border-radius: 12px; margin-bottom: 16px; box-shadow: 0 1px 4px rgba(0,0,0,0.08); }}
+    .badge {{ display: inline-block; background: #fef3c7; color: #92400e; font-size: 0.75rem; font-weight: 700; padding: 4px 8px; border-radius: 6px; margin-bottom: 8px; }}
+    h2 {{ margin: 4px 0 10px; font-size: 1.15rem; line-height: 1.4; }}
+    p {{ line-height: 1.55; color: #374151; }}
+    .btn {{ display: inline-block; margin-top: 8px; padding: 10px 18px; background: #ff9900; color: #111827; font-weight: 700; text-decoration: none; border-radius: 8px; }}
+    .btn:hover {{ background: #f59e0b; }}
+    footer {{ font-size: 0.85rem; color: #6b7280; margin-top: 36px; border-top: 1px solid #d1d5db; padding-top: 16px; }}
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Migliori Offerte Amazon Italia</h1>
+    <p class="sub">Selezione automatica dei ribassi più interessanti su Amazon.it</p>
+  </header>
+  {''.join(cards_html)}
+  <footer>
+    In qualità di Affiliato Amazon io ricevo un guadagno dagli acquisti idonei. I prezzi e la disponibilità possono variare in qualsiasi momento su Amazon.it.
+  </footer>
+</body>
+</html>
+"""
+
+    with open("index.html", "w", encoding="utf-8") as f:
+        f.write(pagina)
+
+
+if __name__ == "__main__":
+    costruisci_pagina()
