@@ -18,11 +18,12 @@ client = genai.Client(api_key=GEMINI_API_KEY)
 def crea_link_amazon_italia(testo_o_url: str, tag: str) -> str:
     """
     Cerca il codice ASIN (10 caratteri alfanumerici tipici di Amazon, es. B09XYZ1234)
-    nel link o nel testo del feed e crea il link pulito per Amazon.it con il tuo tag.
+    nel link o nel testo del feed (inclusi i link di CamelCamelCamel)
+    e crea il link pulito per Amazon.it con il tuo tag.
     """
     if not testo_o_url:
         return ""
-    match = re.search(r"(?:/dp/|/gp/product/|/ASIN/|asin=)([A-Z0-9]{10})", testo_o_url, re.IGNORECASE)
+    match = re.search(r"(?:/dp/|/gp/product/|/product/|/ASIN/|asin=)([A-Z0-9]{10})", testo_o_url, re.IGNORECASE)
     if match:
         asin = match.group(1).upper()
         return f"https://www.amazon.it/dp/{asin}?tag={tag}"
