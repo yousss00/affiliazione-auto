@@ -1,0 +1,1 @@
+# affiliazione-auto
