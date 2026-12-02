@@ -4,40 +4,41 @@ import html
 import feedparser
 from google import genai
 
-# 1. Configurazione da variabili d'ambiente su GitHub
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 AMAZON_TAG = os.environ.get("AMAZON_TAG", "tuoid-21").strip()
-RSS_URL = os.environ.get("RSS_URL", "").strip()
+RSS_URL_RAW = os.environ.get("RSS_URL", "").strip()
 
-if not GEMINI_API_KEY or not RSS_URL:
+if not GEMINI_API_KEY or not RSS_URL_RAW:
     raise ValueError("Mancano GEMINI_API_KEY o RSS_URL nelle variabili d'ambiente.")
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 
 
-def crea_link_amazon_italia(testo_o_url: str, tag: str) -> str:
-    """
-    Cerca il codice ASIN (10 caratteri alfanumerici tipici di Amazon, es. B09XYZ1234)
-    nel link o nel testo del feed (inclusi i link di CamelCamelCamel)
-    e crea il link pulito per Amazon.it con il tuo tag.
-    """
-    if not testo_o_url:
+def estrai_asin(testo: str) -> str:
+    """Cerca un codice ASIN Amazon (10 caratteri alfanumerici, es. B09XYZ1234) in un testo o URL."""
+    if not testo:
         return ""
-    match = re.search(r"(?:/dp/|/gp/product/|/product/|/ASIN/|asin=)([A-Z0-9]{10})", testo_o_url, re.IGNORECASE)
+    # Cerca pattern tipici di URL Amazon o CamelCamelCamel
+    match = re.search(r"(?:/dp/|/gp/product/|/product/|/ASIN/|asin=|/d/)([A-Z0-9]{10})(?:[/?#&\"'\s]|$)", testo, re.IGNORECASE)
     if match:
-        asin = match.group(1).upper()
-        return f"https://www.amazon.it/dp/{asin}?tag={tag}"
+        return match.group(1).upper()
+
+    # Fallback: cerca una parola di 10 caratteri che inizia con B0 (molto comune per i prodotti Amazon)
+    match_b0 = re.search(r"\b(B0[A-Z0-9]{8})\b", testo)
+    if match_b0:
+        return match_b0.group(1).upper()
+
     return ""
 
 
 def genera_scheda_offerta(titolo: str, sintesi: str) -> str:
-    """Chiede a Gemini di scrivere una micro-recensione utile in italiano."""
+    """Chiede a Gemini una scheda breve e utile in italiano."""
     prompt = (
         "Sei un esperto di acquisti online in Italia. Scrivi in italiano massimo 3 frasi brevi "
         "su questo prodotto in offerta: spiega a chi serve davvero e un consiglio pratico prima di comprarlo. "
         "Non inventare prezzi e non usare toni esagerati.\n"
         f"Prodotto: {titolo}\n"
-        f"Dettagli dal feed: {sintesi}"
+        f"Dettagli: {sintesi}"
     )
     response = client.models.generate_content(
         model="gemini-2.5-flash",
@@ -47,30 +48,40 @@ def genera_scheda_offerta(titolo: str, sintesi: str) -> str:
 
 
 def costruisci_pagina():
-    feed = feedparser.parse(RSS_URL)
+    feed_urls = [u.strip() for u in RSS_URL_RAW.split(",") if u.strip()]
     cards_html = []
+    asin_visti = set()
 
-    for voce in feed.entries[:12]:
-        titolo_grezzo = voce.get("title", "Offerta Amazon")
-        sintesi_grezza = voce.get("summary", "")
-        link_grezzo = voce.get("link", "")
+    for url_feed in feed_urls:
+        feed = feedparser.parse(url_feed)
 
-        # Cerchiamo il codice prodotto Amazon sia nel link sia nella descrizione
-        link_affiliato = crea_link_amazon_italia(link_grezzo, AMAZON_TAG)
-        if not link_affiliato:
-            link_affiliato = crea_link_amazon_italia(sintesi_grezza, AMAZON_TAG)
+        for voce in feed.entries[:20]:
+            titolo_grezzo = voce.get("title", "Offerta Amazon")
+            sintesi_grezza = voce.get("summary", "") or voce.get("description", "")
+            link_grezzo = voce.get("link", "")
 
-        # Se non troviamo un prodotto Amazon valido, saltiamo la voce
-        if not link_affiliato:
-            continue
+            # Raccogliamo eventuale testo extra dai link secondari della voce
+            link_extra = " ".join(
+                l.get("href", "") for l in voce.get("links", []) if isinstance(l, dict)
+            )
+            blocco_ricerca = f"{link_grezzo} {link_extra} {sintesi_grezza}"
 
-        titolo = html.escape(titolo_grezzo)
-        try:
-            testo_ai = html.escape(genera_scheda_offerta(titolo_grezzo, sintesi_grezza))
-        except Exception:
-            testo_ai = html.escape("Prodotto selezionato tra i cali di prezzo su Amazon Italia. Verifica disponibilità e dettagli direttamente nella scheda ufficiale.")
+            asin = estrai_asin(blocco_ricerca)
+            if not asin or asin in asin_visti:
+                continue
 
-        card = f"""
+            asin_visti.add(asin)
+            link_affiliato = f"https://www.amazon.it/dp/{asin}?tag={AMAZON_TAG}"
+
+            titolo = html.escape(titolo_grezzo)
+            try:
+                testo_ai = html.escape(genera_scheda_offerta(titolo_grezzo, sintesi_grezza))
+            except Exception:
+                testo_ai = html.escape(
+                    "Prodotto selezionato tra le offerte su Amazon Italia. Verifica disponibilità e dettagli nella scheda ufficiale."
+                )
+
+            card = f"""
         <article class="card">
           <span class="badge">Offerta Amazon.it</span>
           <h2>{titolo}</h2>
@@ -80,10 +91,18 @@ def costruisci_pagina():
           </a>
         </article>
         """
-        cards_html.append(card)
+            cards_html.append(card)
+
+            if len(cards_html) >= 12:
+                break
+
+        if len(cards_html) >= 12:
+            break
 
     if not cards_html:
-        cards_html.append("<p>Nessuna nuova offerta trovata in questo ciclo. Riprova al prossimo aggiornamento.</p>")
+        cards_html.append(
+            "<p>Nessuna nuova offerta con codice prodotto riconosciuto in questo ciclo. Riprova al prossimo aggiornamento.</p>"
+        )
 
     pagina = f"""<!DOCTYPE html>
 <html lang="it">
